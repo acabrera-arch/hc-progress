@@ -947,3 +947,62 @@ export async function POST(req, context) {
   }
 
 }
+
+
+// Single-use delivery from the authenticated production app. This operation cannot create projects,
+// edit contact information, change payment stages or trigger notifications.
+const productionStages = new Set(['design','ordering','fabrication','finishing','schedule','install','punch','complete']);
+export async function PATCH(req, context) {
+  const ticket=req.headers.get('x-millmark-ticket');
+  if(!ticket || !/^[a-f0-9]{64}$/.test(ticket))return json({error:'Unauthorized'},401);
+  const id = await getProjectId(context);
+  let input;
+  try {
+    const proof=await fetch('https://millmark.harwoodcarpentry.pro/api/project-status',{
+      method:'POST',headers:{'x-millmark-redeem':ticket},cache:'no-store',
+      redirect:'error',signal:AbortSignal.timeout(6500)
+    });
+    if(!proof.ok)return json({error:'Ticket rejected'},401);
+    input=await proof.json();
+    if(input?.projectId!==id)return json({error:'Project mismatch'},403);
+  }catch{return json({error:'Could not confirm delivery'},503);}
+  if (!id || !productionStages.has(input?.stage) ||
+      !['done','not_started','in_progress'].includes(input.status) ||
+      typeof input.note !== 'string' || input.note.length > 1000)
+    return json({error:'Invalid stage update'},400);
+  const conflict = () => json({error:'Refresh the project before updating.'},409);
+  try {
+    const {rows:[row]} = await sql`
+      SELECT steps_json, steps_json::text AS snapshot, status
+      FROM projects WHERE project_id = ${id}`;
+    if (!row) return json({error:'Project not found'},404);
+    const raw = parseMaybeJson(row.steps_json) ?? [];
+    if (!Array.isArray(raw)) return conflict();
+    const current = normalizeSteps(raw).find(s=>s.id===input.stage);
+    const unchanged = current.status===input.status && current.note===input.note;
+    if (unchanged) return json({ok:true},200);
+    if (current.status!==input.previous?.status || current.note!==input.previous?.note ||
+        current.title!==input.previous?.title) return conflict();
+    const index = raw.findIndex(s=>s?.id===input.stage);
+    if (raw.filter(s=>s?.id===input.stage).length>1) return conflict();
+    raw[index<0?raw.length:index] = {
+      ...(index<0?current:raw[index]),status:input.status,
+      done:input.status==='done',note:input.note
+    };
+    // Preserve administrative flags and the independently scheduled stages.
+    let status = row.status;
+    if (input.stage==='complete') {
+      if (input.status==='done') status='Completed';
+      else if (/^complete[d]?$/i.test(status)) status='In Progress';
+    } else if (/^not started$/i.test(status) && input.status!=='not_started') status='In Progress';
+    const updated = await sql`
+      UPDATE projects SET steps_json=CAST(${JSON.stringify(raw)} AS jsonb),
+        updated_at=NOW(),status=${status}
+      WHERE project_id=${id} AND steps_json::text IS NOT DISTINCT FROM ${row.snapshot}
+        AND status IS NOT DISTINCT FROM ${row.status}
+      RETURNING project_id`;
+    return updated.rows.length ? json({ok:true},200) : conflict();
+  } catch {
+    return json({error:'Stage update unavailable'},503);
+  }
+}
