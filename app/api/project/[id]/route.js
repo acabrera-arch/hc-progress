@@ -966,6 +966,30 @@ export async function PATCH(req, context) {
     input=await proof.json();
     if(input?.projectId!==id)return json({error:'Project mismatch'},403);
   }catch{return json({error:'Could not confirm delivery'},503);}
+  if (input.action==='createCommercial') {
+    if (!/^HC-[0-9]{4}-[0-9]{3}$/.test(id) ||
+        !/^[a-f0-9-]{36}$/.test(input.requestId) ||
+        typeof input.client!=='string' || !input.client.trim() || input.client.length>140 ||
+        !Array.isArray(input.completed) || input.completed.some(s=>!productionStages.has(s)))
+      return json({error:'Invalid project'},400);
+    const steps=normalizeSteps([]).map(step=>input.completed.includes(step.id)
+      ? {...step,done:true,status:'done'} : step);
+    // Keep the request token outside normalized public fields for safe retries.
+    steps[0].creationRequest=input.requestId;
+    const status=input.completed.includes('complete')?'Completed':input.completed.length?'In Progress':'Not Started';
+    try {
+      const inserted=await sql`
+        INSERT INTO projects (project_id,client_name,notify_via,status,steps_json,tags_json,updated_at)
+        VALUES (${id},${input.client},'none',${status},CAST(${JSON.stringify(steps)} AS jsonb),'["Commercial"]'::jsonb,NOW())
+        ON CONFLICT (project_id) DO NOTHING RETURNING project_id`;
+      if(!inserted.rows.length){
+        const existing=await sql`SELECT project_id FROM projects WHERE project_id=${id}
+          AND steps_json->0->>'creationRequest'=${input.requestId} AND client_name=${input.client}`;
+        if(!existing.rows.length)return json({error:'ID already assigned'},409);
+      }
+      return json({ok:true,projectId:id},200);
+    }catch{return json({error:'Project creation unavailable'},503);}
+  }
   if (!id || !productionStages.has(input?.stage) ||
       !['done','not_started','in_progress'].includes(input.status) ||
       typeof input.note !== 'string' || input.note.length > 1000)
